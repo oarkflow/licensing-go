@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -54,12 +53,7 @@ func SetRestartOnActivation(restart bool) {
 // Run handles license validation and runs the application handler
 func Run(cfg Config, handler LicensedAppFunc) {
 	originalArgs = append([]string(nil), os.Args...)
-	// Parse only known license flags, ignore unknown flags for the app to handle
-	flag.CommandLine.Init(os.Args[0], flag.ContinueOnError)
-	flag.CommandLine.Parse(filterLicenseFlags(os.Args[1:]))
-
-	// Strip license flags from os.Args so they don't conflict with CLI framework
-	os.Args = stripLicenseFlags(os.Args)
+	// The SDK never parses, strips, or rewrites the host application's flags.
 
 	clientCfg := ResolveClientConfig(cfg)
 	ctx := context.Background()
@@ -125,9 +119,10 @@ func attemptActivation(client *Client, credentials ...*Credentials) (*LicenseDat
 			credSource = "parameter"
 		}
 	} else {
-		// 1) Prefer piped JSON from stdin when available — this should take
-		// precedence over local files so CI/servers can provide credentials safely.
-		if !isatty.IsTerminal(os.Stdin.Fd()) {
+		// 1) Piped JSON from stdin only when the application opted in
+		// (Config.AllowStdinCredentials); the SDK must not consume the host
+		// app's stdin by default.
+		if client.config.AllowStdinCredentials && !isatty.IsTerminal(os.Stdin.Fd()) {
 			if c, err := readCredentialsFromStdin(); err != nil {
 				return nil, fmt.Errorf("failed to read credentials from stdin: %w", err)
 			} else if c != nil {
@@ -136,15 +131,16 @@ func attemptActivation(client *Client, credentials ...*Credentials) (*LicenseDat
 			}
 		}
 
-		// 2) If not provided via stdin, check for a local `licensing.json` file in the CWD.
-		if creds == nil {
-			if c, err := loadCredentialsFromCWD(); err != nil {
-				// Non-fatal; continue to other resolution methods.
-				zlog.Warn("failed to load credentials from licensing.json in current directory", zlog.ErrorChain(err))
-			} else if c != nil {
-				creds = c
-				credSource = "file:./licensing.json"
+		// 2) Explicit credentials file configured by the application only.
+		// There is deliberately NO implicit ./licensing.json lookup: a planted
+		// file in the working directory must never bind this device.
+		if creds == nil && client.config.CredentialsFilePath != "" {
+			credsFile, err := LoadCredentialsFile(client.config.CredentialsFilePath)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load credentials file %s: %w", client.config.CredentialsFilePath, err)
 			}
+			creds = &Credentials{Email: credsFile.Email, ClientID: credsFile.ClientID, LicenseKey: credsFile.LicenseKey}
+			credSource = "file:" + client.config.CredentialsFilePath
 		}
 
 		// 3) Finally, try the ResolveCredentials hook (default returns nil).
@@ -211,7 +207,11 @@ func attemptActivation(client *Client, credentials ...*Credentials) (*LicenseDat
 }
 
 func restartAfterActivation() {
-	fmt.Println("🔁 Restarting Secretr to finish activation...")
+	if os.Getenv("LICENSING_RESTARTED_AFTER_ACTIVATION") == "1" {
+		zlog.Default().Fatal("activation restart loop detected; not restarting again")
+	}
+	_ = os.Setenv("LICENSING_RESTARTED_AFTER_ACTIVATION", "1")
+	fmt.Println("🔁 Restarting application to finish activation...")
 	exe, err := os.Executable()
 	if err != nil {
 		zlog.Default().Fatal("failed to locate executable for restart", zlog.ErrorChain(err))
@@ -229,10 +229,11 @@ func restartAfterActivation() {
 	os.Exit(0)
 }
 
-// EnsureActivated ensures the client is activated. It will attempt verification
-// and, if necessary, perform activation using any available credentials sources
-// (configured license file, ./licensing.json, piped JSON on stdin, or interactive
-// prompt when a terminal is present).
+// EnsureActivated ensures the client is activated. Credential sources, in
+// order: explicit Config.CredentialsFilePath, opt-in stdin JSON
+// (Config.AllowStdinCredentials), custom prompter, interactive prompt.
+// It never reads ./licensing.json from the working directory, and
+// Config.LicenseFile is only the stored-license filename.
 func EnsureActivated(cfg Config) (*LicenseData, error) {
 	clientCfg := ResolveClientConfig(cfg)
 	client, err := NewClient(clientCfg)
@@ -247,49 +248,15 @@ func EnsureActivated(cfg Config) (*LicenseData, error) {
 			if errors.Is(err, ErrServerUnavailable) {
 				return nil, fmt.Errorf("license server unavailable: %w", err)
 			}
-			// Try to reactivate if verification fails
-			license, err = attemptActivation(client)
-			if err != nil {
-				return nil, fmt.Errorf("license activation failed: %w", err)
-			}
-			return license, nil
+			// Verification failed (revoked/expired/tampered/clock rollback):
+			// do not silently fall into re-activation prompting; surface it.
+			// Callers that want renewal use PromptForLicenseRenewal explicitly.
+			return nil, fmt.Errorf("license verification failed: %w", err)
 		}
 		return license, nil
 	}
 
-	// Not activated - prefer piped stdin first (highest precedence)
-	if !isatty.IsTerminal(os.Stdin.Fd()) {
-		if c, err := readCredentialsFromStdin(); err != nil {
-			return nil, fmt.Errorf("failed to read credentials from stdin: %w", err)
-		} else if c != nil {
-			license, err := attemptActivation(client, c)
-			if err != nil {
-				return nil, fmt.Errorf("license activation failed: %w", err)
-			}
-			return license, nil
-		}
-	}
-
-	// Next, try configured license file if provided
-	if cfg.LicenseFile != "" {
-		credsFile, err := LoadCredentialsFile(cfg.LicenseFile)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load license file %s: %w", cfg.LicenseFile, err)
-		}
-		creds := &Credentials{
-			Email:      credsFile.Email,
-			ClientID:   credsFile.ClientID,
-			LicenseKey: credsFile.LicenseKey,
-		}
-		license, err := attemptActivation(client, creds)
-		if err != nil {
-			return nil, fmt.Errorf("license activation failed: %w", err)
-		}
-		return license, nil
-	}
-
-	// Defer to attemptActivation which will check ./licensing.json and, if a terminal is present,
-	// fall back to interactive prompts.
+	// attemptActivation uses only explicit/opt-in sources, then prompts.
 	license, err := attemptActivation(client)
 	if err != nil {
 		return nil, fmt.Errorf("license activation failed: %w", err)
@@ -302,7 +269,7 @@ func activateTrial(client *Client, email string) (*LicenseData, error) {
 	fmt.Println("🎁 Checking trial eligibility...")
 
 	// Check trial eligibility first
-	eligibility, err := client.CheckTrialEligibility("")
+	eligibility, err := client.CheckTrialEligibility(client.config.ProductID)
 	if err != nil {
 		if errors.Is(err, ErrServerUnavailable) {
 			return nil, fmt.Errorf("cannot reach license server - please check your network connection: %w", err)
@@ -324,8 +291,8 @@ func activateTrial(client *Client, email string) (*LicenseData, error) {
 		return nil, fmt.Errorf("trial not available: %s", eligibility.Message)
 	}
 
-	// Request trial license (7 days default)
-	license, err := client.RequestTrial(email, "", "", 7)
+	// Request trial license (duration is server policy, not client-chosen)
+	license, err := client.RequestTrial(email, client.config.ProductID, "", 0) // server decides trial length
 	if err != nil {
 		if errors.Is(err, ErrServerUnavailable) {
 			return nil, fmt.Errorf("cannot reach license server - please check your network connection: %w", err)
@@ -347,13 +314,13 @@ func PromptForCredentialsInteractiveExported(client *Client) (*Credentials, erro
 // promptForCredentialsInteractive prompts for license credentials using huh forms
 func promptForCredentialsInteractive(client *Client) (*Credentials, error) {
 	if !hasTerminal() {
-		return nil, fmt.Errorf("no terminal available: please provide credentials via `licensing.json` in the current directory or pipe JSON credentials to stdin")
+		return nil, fmt.Errorf("no terminal available: set Config.CredentialsFilePath, enable Config.AllowStdinCredentials, or run interactively")
 	}
 	var inputMethod string
 
 	// Check trial eligibility before showing options
 	trialAvailable := false
-	eligibility, err := client.CheckTrialEligibility("")
+	eligibility, err := client.CheckTrialEligibility(client.config.ProductID)
 	if err == nil && eligibility.Eligible {
 		trialAvailable = true
 	}
@@ -405,7 +372,7 @@ func promptForCredentialsInteractive(client *Client) (*Credentials, error) {
 // promptForTrialInteractive prompts for email to start a trial
 func promptForTrialInteractive() (*Credentials, error) {
 	if !hasTerminal() {
-		return nil, fmt.Errorf("no terminal available: please provide credentials via `licensing.json` in the current directory or pipe JSON credentials to stdin")
+		return nil, fmt.Errorf("no terminal available: set Config.CredentialsFilePath, enable Config.AllowStdinCredentials, or run interactively")
 	}
 	var email string
 
@@ -445,7 +412,7 @@ func promptForTrialInteractive() (*Credentials, error) {
 // promptForJSONInteractive prompts for JSON credentials using huh
 func promptForJSONInteractive() (*Credentials, error) {
 	if !hasTerminal() {
-		return nil, fmt.Errorf("no terminal available: please provide credentials via `licensing.json` in the current directory or pipe JSON credentials to stdin")
+		return nil, fmt.Errorf("no terminal available: set Config.CredentialsFilePath, enable Config.AllowStdinCredentials, or run interactively")
 	}
 	var jsonInput string
 
@@ -508,7 +475,7 @@ func promptForJSONInteractive() (*Credentials, error) {
 // promptForIndividualFieldsInteractive prompts for each credential field using huh
 func promptForIndividualFieldsInteractive() (*Credentials, error) {
 	if !hasTerminal() {
-		return nil, fmt.Errorf("no terminal available: please provide credentials via `licensing.json` in the current directory or pipe JSON credentials to stdin")
+		return nil, fmt.Errorf("no terminal available: set Config.CredentialsFilePath, enable Config.AllowStdinCredentials, or run interactively")
 	}
 	var email, clientID, licenseKey string
 
@@ -584,29 +551,9 @@ func hasTerminal() bool {
 	return isatty.IsTerminal(os.Stdin.Fd())
 }
 
-// loadCredentialsFromCWD checks for ./licensing.json and loads it if present.
-func loadCredentialsFromCWD() (*Credentials, error) {
-	const fname = "licensing.json"
-	if _, err := os.Stat(fname); err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	credsFile, err := LoadCredentialsFile(fname)
-	if err != nil {
-		return nil, err
-	}
-	return &Credentials{
-		Email:      credsFile.Email,
-		ClientID:   credsFile.ClientID,
-		LicenseKey: credsFile.LicenseKey,
-	}, nil
-}
-
 // readCredentialsFromStdin reads credentials JSON from stdin (non-tty servers).
 func readCredentialsFromStdin() (*Credentials, error) {
-	data, err := io.ReadAll(os.Stdin)
+	data, err := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
 	if err != nil {
 		return nil, err
 	}
@@ -622,82 +569,6 @@ func readCredentialsFromStdin() (*Credentials, error) {
 	}
 	creds.Source = "stdin"
 	return &creds, nil
-}
-
-// filterLicenseFlags extracts only the license-related flags from args
-// Note: License credentials cannot be passed via flags - only non-sensitive config flags are allowed
-func filterLicenseFlags(args []string) []string {
-	licenseFlags := map[string]bool{
-		"http-timeout": true,
-		"api-key":      true,
-	}
-	var filtered []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		// Check if it's a flag
-		if len(arg) > 1 && arg[0] == '-' {
-			name := arg[1:]
-			if len(name) > 0 && name[0] == '-' {
-				name = name[1:] // strip second dash for --flag
-			}
-			// Check for = syntax
-			if idx := indexOf(name, '='); idx >= 0 {
-				name = name[:idx]
-			}
-			if licenseFlags[name] {
-				filtered = append(filtered, arg)
-				// If no = and next arg exists and doesn't start with -, it's the value
-				if indexOf(arg, '=') < 0 && i+1 < len(args) && len(args[i+1]) > 0 && args[i+1][0] != '-' {
-					i++
-					filtered = append(filtered, args[i])
-				}
-			}
-		}
-	}
-	return filtered
-}
-
-// stripLicenseFlags removes license-related flags from args so they don't conflict with CLI
-// Note: License credentials cannot be passed via flags - only non-sensitive config flags are stripped
-func stripLicenseFlags(args []string) []string {
-	licenseFlags := map[string]bool{
-		"http-timeout": true,
-		"api-key":      true,
-	}
-	var filtered []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		// Check if it's a flag
-		if len(arg) > 1 && arg[0] == '-' {
-			name := arg[1:]
-			if len(name) > 0 && name[0] == '-' {
-				name = name[1:] // strip second dash for --flag
-			}
-			// Check for = syntax
-			if idx := indexOf(name, '='); idx >= 0 {
-				name = name[:idx]
-			}
-			if licenseFlags[name] {
-				// Skip this flag
-				// If no = and next arg exists and doesn't start with -, skip the value too
-				if indexOf(arg, '=') < 0 && i+1 < len(args) && len(args[i+1]) > 0 && args[i+1][0] != '-' {
-					i++
-				}
-				continue
-			}
-		}
-		filtered = append(filtered, arg)
-	}
-	return filtered
-}
-
-func indexOf(s string, c byte) int {
-	for i := 0; i < len(s); i++ {
-		if s[i] == c {
-			return i
-		}
-	}
-	return -1
 }
 
 // PromptForLicenseRenewal prompts for new license credentials when the current license has expired.
@@ -724,7 +595,6 @@ func PromptForLicenseRenewal(cfg Config) (*LicenseData, error) {
 	fmt.Println()
 	fmt.Printf("📱 Device Fingerprint: %s\n", fingerprint)
 	fmt.Println()
-	fmt.Println("💡 Get a new license at: https://secretr.app#pricing")
 	fmt.Println()
 
 	// Prompt for credentials (no trial option)
@@ -766,7 +636,7 @@ func PromptForLicenseRenewal(cfg Config) (*LicenseData, error) {
 // promptForRenewalCredentials prompts for license credentials without trial option
 func promptForRenewalCredentials() (*Credentials, error) {
 	if !hasTerminal() {
-		return nil, fmt.Errorf("no terminal available: please provide credentials via `licensing.json` in the current directory or pipe JSON credentials to stdin")
+		return nil, fmt.Errorf("no terminal available: set Config.CredentialsFilePath, enable Config.AllowStdinCredentials, or run interactively")
 	}
 	var inputMethod string
 

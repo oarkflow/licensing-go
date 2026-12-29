@@ -1,1 +1,6 @@
-{ "email": "user-trial@example.com", "client_id": "75f7ee81-dce0-4378-82e9-1aafc9abbd07", "license_key": "U6PSF-T5N6V-SGIOP-EZZT6-N2Y6E-47J6D-2QKKR-TZM45" }
+{
+  "_comment": "PLACEHOLDER ONLY. The real-looking license key previously committed here must be treated as compromised: revoke/rotate it server-side and purge it from git history. Copy this file outside the repo, fill in your own credentials, chmod 600, and pass it explicitly with -credentials-file.",
+  "email": "you@example.com",
+  "client_id": "REPLACE_WITH_CLIENT_ID",
+  "license_key": "REPLACE_WITH_LICENSE_KEY"
+}

@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"os"
 
 	licensing "github.com/oarkflow/licensing-go"
 )
@@ -19,6 +20,7 @@ func main() {
 	deviceKeyFile := flag.String("device-key-file", "", "Software device key filename/path")
 	deviceKeyName := flag.String("device-key-name", "", "OS keyring key label")
 	tpmDevice := flag.String("tpm-device", "", "TPM device path when forcing TPM")
+	trustedKeyFile := flag.String("trusted-signing-key", "", "REQUIRED: path to server RSA signing PUBLIC KEY PEM, provisioned with the app (not fetched from the server)")
 	action := flag.String("action", "identity", "Action: identity, activate, verify, or trial")
 	email := flag.String("email", "", "Email for activation or trial")
 	clientID := flag.String("client-id", "", "Client ID for activation")
@@ -26,16 +28,24 @@ func main() {
 	planID := flag.String("plan-id", "", "Plan ID for trial activation")
 	flag.Parse()
 
+	if *trustedKeyFile == "" {
+		log.Fatal("--trusted-signing-key is required (provision the server signing public key with the app)")
+	}
+	trustedKeyPEM, err := os.ReadFile(*trustedKeyFile)
+	if err != nil {
+		log.Fatalf("read trusted signing key: %v", err)
+	}
 	cfg := licensing.Config{
-		ServerURL:         *serverURL,
-		ConfigDir:         *configDir,
-		LicenseFile:       *licenseFile,
-		ProductID:         *productID,
-		AllowInsecureHTTP: *insecure,
-		DeviceKeyProvider: *deviceKeyProvider,
-		DeviceKeyFile:     *deviceKeyFile,
-		DeviceKeyName:     *deviceKeyName,
-		TPMDevice:         *tpmDevice,
+		TrustedSigningPublicKeysPEM: []string{string(trustedKeyPEM)},
+		ServerURL:                   *serverURL,
+		ConfigDir:                   *configDir,
+		LicenseFile:                 *licenseFile,
+		ProductID:                   *productID,
+		AllowInsecureHTTP:           *insecure,
+		DeviceKeyProvider:           *deviceKeyProvider,
+		DeviceKeyFile:               *deviceKeyFile,
+		DeviceKeyName:               *deviceKeyName,
+		TPMDevice:                   *tpmDevice,
 	}
 
 	client, err := licensing.NewClient(cfg)

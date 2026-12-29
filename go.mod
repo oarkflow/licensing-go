@@ -6,7 +6,7 @@ require (
 	github.com/charmbracelet/huh v1.0.1
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/mattn/go-isatty v0.0.24
-	github.com/oarkflow/licensing v0.0.35
+	github.com/oarkflow/licensing v0.0.36
 	github.com/oarkflow/zlog v0.0.4
 )
 

@@ -1,272 +1,144 @@
 package licensing
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestTamperDetector(t *testing.T) {
-	td := NewTamperDetector(100 * time.Millisecond)
-	if td == nil {
-		t.Fatal("expected non-nil TamperDetector")
+func TestNewClientFailsClosedWithoutTrustedKeys(t *testing.T) {
+	if _, err := NewClient(Config{ConfigDir: t.TempDir(), ServerURL: "https://example.com"}); err == nil {
+		t.Fatal("expected error without TrustedSigningPublicKeysPEM")
 	}
-	td.Start()
-	time.Sleep(50 * time.Millisecond)
-	td.Stop()
-	failures := td.Failures()
-	_ = failures
-}
-
-func TestEnableTamperDetection(t *testing.T) {
-	cfg := ResolveClientConfig(Config{
-		ServerURL:         "http://localhost:9999",
-		AllowInsecureHTTP: true,
-	})
-	c, err := NewClient(cfg)
-	if err != nil {
-		t.Fatalf("NewClient failed: %v", err)
-	}
-	c.EnableTamperDetection()
-	if !c.TamperEnabled {
-		t.Fatal("expected TamperEnabled to be true")
-	}
-	if c.TamperDetector == nil {
-		t.Fatal("expected TamperDetector to be non-nil")
-	}
-	if c.SecurityMetrics == nil {
-		t.Fatal("expected SecurityMetrics to be non-nil")
+	if _, err := NewClient(Config{ConfigDir: t.TempDir(), TrustedSigningPublicKeysPEM: []string{"not a pem"}}); err == nil {
+		t.Fatal("expected error with malformed trusted key")
 	}
 }
 
-func TestRunIntegrityChecks(t *testing.T) {
-	cfg := ResolveClientConfig(Config{
-		ServerURL:         "http://localhost:9999",
-		AllowInsecureHTTP: true,
-	})
-	c, err := NewClient(cfg)
+// A self-signed license (attacker key embedded in the file) must be rejected.
+func TestForgedSelfSignedLicenseRejected(t *testing.T) {
+	attacker, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("NewClient failed: %v", err)
+		t.Fatal(err)
 	}
-	failures := c.RunIntegrityChecks()
-	_ = failures
-}
-
-func TestVerifyWithIntegrity(t *testing.T) {
-	cfg := ResolveClientConfig(Config{
-		ServerURL:         "http://localhost:9999",
-		AllowInsecureHTTP: true,
-	})
-	c, err := NewClient(cfg)
+	fp := "fp:v2:ed25519:" + strings.Repeat("ab", 32)
+	ct := []byte("forged-ciphertext")
+	h := sha256.Sum256(append(append([]byte(nil), ct...), []byte(fp)...))
+	sig, err := rsa.SignPSS(rand.Reader, attacker, crypto.SHA256, h[:], nil)
 	if err != nil {
-		t.Fatalf("NewClient failed: %v", err)
+		t.Fatal(err)
 	}
-	c.EnableTamperDetection()
-	_, failures, err := c.VerifyWithIntegrity()
-	if err == nil {
-		t.Log("expected error (no server), got nil")
+	der, _ := x509.MarshalPKIXPublicKey(&attacker.PublicKey)
+	stored := &StoredLicense{EncryptedData: ct, Signature: sig, PublicKey: der, DeviceFingerprint: fp}
+	if err := VerifyStoredLicenseSignature(stored, testTrustedKeysPEM(t)); err == nil {
+		t.Fatal("self-signed forged license must not verify against trusted keys")
 	}
-	_ = failures
-}
-
-func TestGetSecurityMetrics(t *testing.T) {
-	cfg := ResolveClientConfig(Config{
-		ServerURL:         "http://localhost:9999",
-		AllowInsecureHTTP: true,
-	})
-	c, err := NewClient(cfg)
-	if err != nil {
-		t.Fatalf("NewClient failed: %v", err)
-	}
-	_, err = c.GetSecurityMetrics()
-	if err == nil {
-		t.Fatal("expected error when security metrics not initialized")
-	}
-	c.EnableTamperDetection()
-	snap, err := c.GetSecurityMetrics()
-	if err != nil {
-		t.Fatalf("GetSecurityMetrics failed: %v", err)
-	}
-	if snap.TotalValidations != 0 {
-		t.Fatalf("expected 0 validations, got %d", snap.TotalValidations)
+	if err := VerifyStoredLicenseSignature(stored, nil); err == nil {
+		t.Fatal("verification without trusted keys must fail closed")
 	}
 }
 
-func TestPinnedCertVerifier(t *testing.T) {
+func TestSPKIPinVerifier(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatalf("GenerateKey failed: %v", err)
+		t.Fatal(err)
 	}
-	template := &x509.Certificate{
-		SerialNumber: nil,
-	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
 	certDER, err := x509.CreateCertificate(rand.Reader, template, template, pub, priv)
 	if err != nil {
-		t.Fatalf("CreateCertificate failed: %v", err)
+		t.Fatal(err)
 	}
-	h := sha256.Sum256(certDER)
-	pinnedHash := hex.EncodeToString(h[:])
-	verifier := pinnedCertVerifier(pinnedHash)
-	err = verifier([][]byte{certDER}, nil)
+	cert, err := x509.ParseCertificate(certDER)
 	if err != nil {
-		t.Fatalf("expected no error with matching hash, got: %v", err)
+		t.Fatal(err)
 	}
-	verifier2 := pinnedCertVerifier(hex.EncodeToString([]byte{1, 2, 3, 4}))
-	err = verifier2([][]byte{certDER}, nil)
-	if err == nil {
-		t.Fatal("expected error with wrong hash")
+	pin := SPKIPinForCertificate(cert)
+	if err := spkiPinVerifier([]string{strings.ToUpper(pin)})([][]byte{certDER}, nil); err != nil {
+		t.Fatalf("matching SPKI pin rejected: %v", err)
 	}
-	err = verifier(nil, nil)
-	if err == nil {
-		t.Fatal("expected error with empty certs")
+	if err := spkiPinVerifier([]string{strings.Repeat("00", 32)})([][]byte{certDER}, nil); err == nil {
+		t.Fatal("wrong SPKI pin accepted")
+	}
+	if err := spkiPinVerifier([]string{pin})(nil, nil); err == nil {
+		t.Fatal("empty certs accepted")
 	}
 }
 
-func TestEncryptDecryptEnvelope(t *testing.T) {
-	key := DeriveSessionKey([]byte("test-secret"))
-	plaintext := []byte("hello, secure world!")
-	env, err := EncryptEnvelope(plaintext, key)
+func TestClockWatermarkRollbackFailsClosed(t *testing.T) {
+	cfg := Config{ConfigDir: t.TempDir(), ServerURL: "https://example.com", TrustedSigningPublicKeysPEM: testTrustedKeysPEM(t)}
+	c, err := NewClient(cfg)
 	if err != nil {
-		t.Fatalf("EncryptEnvelope failed: %v", err)
+		t.Fatal(err)
 	}
-	decrypted, err := DecryptEnvelope(env, key)
+	now := time.Now()
+	c.advanceClockWatermark(now.Add(24 * time.Hour)) // simulate last-seen tomorrow
+	if err := c.checkClockWatermark(now); err == nil {
+		t.Fatal("clock before watermark must fail closed")
+	}
+	if err := c.checkClockWatermark(now.Add(25 * time.Hour)); err != nil {
+		t.Fatalf("clock after watermark rejected: %v", err)
+	}
+	info, err := os.Stat(c.watermarkPath())
 	if err != nil {
-		t.Fatalf("DecryptEnvelope failed: %v", err)
+		t.Fatal(err)
 	}
-	if string(decrypted) != string(plaintext) {
-		t.Fatalf("round-trip mismatch: got %s, want %s", decrypted, plaintext)
-	}
-	wrongKey := DeriveSessionKey([]byte("wrong-secret"))
-	_, err = DecryptEnvelope(env, wrongKey)
-	if err == nil {
-		t.Fatal("expected error with wrong key")
-	}
-	env[0] ^= 0xFF
-	_, err = DecryptEnvelope(env, key)
-	if err == nil {
-		t.Fatal("expected error with corrupted envelope")
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("watermark perms = %o, want 600", info.Mode().Perm())
 	}
 }
 
-func TestKeyRotationManager(t *testing.T) {
-	krm := NewKeyRotationManager(90*24*time.Hour, 7*24*time.Hour)
-	rec, err := krm.GenerateAndRotate()
+func TestAllowInsecureHTTPDoesNotSkipTLSVerify(t *testing.T) {
+	cfg := Config{ConfigDir: t.TempDir(), ServerURL: "http://127.0.0.1:1", AllowInsecureHTTP: true, TrustedSigningPublicKeysPEM: testTrustedKeysPEM(t)}
+	c, err := NewClient(cfg)
 	if err != nil {
-		t.Fatalf("GenerateAndRotate failed: %v", err)
+		t.Fatal(err)
 	}
-	if rec.ID == "" {
-		t.Fatal("expected non-empty key ID")
+	hc := c.httpClient()
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatal("expected TLS config on coupon transport")
 	}
-	if !rec.Active {
-		t.Fatal("expected new key to be active")
+	if tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("AllowInsecureHTTP must not set InsecureSkipVerify")
 	}
-	active := krm.ActiveKeys()
-	if len(active) != 1 {
-		t.Fatalf("expected 1 active key, got %d", len(active))
-	}
-}
-
-func TestDeriveSessionKey(t *testing.T) {
-	key1 := DeriveSessionKey([]byte("shared-secret"))
-	key2 := DeriveSessionKey([]byte("shared-secret"))
-	if len(key1) != 32 {
-		t.Fatalf("expected 32-byte key, got %d", len(key1))
-	}
-	if string(key1) != string(key2) {
-		t.Fatal("expected deterministic key derivation")
-	}
-}
-
-func TestSecurityMetrics(t *testing.T) {
-	sm := NewSecurityMetrics()
-	sm.RecordValidation(true)
-	sm.RecordValidation(false)
-	sm.RecordValidation(true)
-	sm.RecordTamperCheck(true)
-	sm.RecordTamperCheck(false)
-	sm.SetDebuggerDetected()
-	snap := sm.Snapshot()
-	if snap.TotalValidations != 3 {
-		t.Fatalf("expected 3 total validations, got %d", snap.TotalValidations)
-	}
-	if snap.FailedValidations != 1 {
-		t.Fatalf("expected 1 failed validation, got %d", snap.FailedValidations)
-	}
-	if snap.TamperFailures != 1 {
-		t.Fatalf("expected 1 tamper failure, got %d", snap.TamperFailures)
-	}
-	if !snap.DebuggerDetected {
-		t.Fatal("expected debugger detected")
+	if hc.CheckRedirect == nil {
+		t.Fatal("redirects must not be followed with license headers")
 	}
 }
 
 func TestSSHKeyAuth(t *testing.T) {
 	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		t.Fatalf("GenerateKey failed: %v", err)
+		t.Fatal(err)
 	}
 	privBytes, err := x509.MarshalPKCS8PrivateKey(privKey)
 	if err != nil {
-		t.Fatalf("MarshalPKCS8PrivateKey failed: %v", err)
+		t.Fatal(err)
 	}
-	privPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "PRIVATE KEY",
-		Bytes: privBytes,
-	})
 	keyFile := filepath.Join(t.TempDir(), "test_key.pem")
-	if err := os.WriteFile(keyFile, privPEM, 0600); err != nil {
-		t.Fatalf("WriteFile failed: %v", err)
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privBytes}), 0o600); err != nil {
+		t.Fatal(err)
 	}
-
-	cfg := ResolveClientConfig(Config{
-		ServerURL:         "http://localhost:9999",
-		SSHKeyPath:        keyFile,
-		ClientID:          "test-client",
-		AllowInsecureHTTP: true,
-	})
-	c, err := NewClient(cfg)
+	c, err := NewClient(Config{ConfigDir: t.TempDir(), ServerURL: "https://example.com", SSHKeyPath: keyFile, ClientID: "test-client", TrustedSigningPublicKeysPEM: testTrustedKeysPEM(t)})
 	if err != nil {
-		t.Fatalf("NewClient failed: %v", err)
+		t.Fatal(err)
 	}
-
-	req, err := http.NewRequest("GET", "http://example.com", nil)
-	if err != nil {
-		t.Fatalf("NewRequest failed: %v", err)
-	}
+	req, _ := http.NewRequest("GET", "https://example.com", nil)
 	c.addSSHKeyAuth(req)
-	if req.Header.Get("X-Client-ID") != "test-client" {
-		t.Fatal("expected X-Client-ID header")
-	}
-	if req.Header.Get("X-Timestamp") == "" {
-		t.Fatal("expected X-Timestamp header")
-	}
-	if req.Header.Get("X-Signature") == "" {
-		t.Fatal("expected X-Signature header")
-	}
-
-	sigHex := req.Header.Get("X-Signature")
-	sig, err := hex.DecodeString(sigHex)
-	if err != nil {
-		t.Fatalf("DecodeString failed: %v", err)
-	}
-	msg := "test-client:" + req.Header.Get("X-Timestamp")
-	if !ed25519.Verify(pubKey, []byte(msg), sig) {
-		t.Fatal("signature verification failed")
-	}
-}
-
-func BenchmarkTamperDetection(b *testing.B) {
-	td := NewTamperDetector(0)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		td.runChecks()
+	sig, err := hex.DecodeString(req.Header.Get("X-Signature"))
+	if err != nil || !ed25519.Verify(pubKey, []byte("test-client:"+req.Header.Get("X-Timestamp")), sig) {
+		t.Fatal("SSH auth signature invalid")
 	}
 }

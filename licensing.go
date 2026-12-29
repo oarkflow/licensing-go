@@ -5,14 +5,16 @@
 // - TLS connections with optional custom CA configuration
 // - RSA-PSS license signature verification
 // - AES-GCM encrypted local license storage
-// - Encrypted checksum verification for local tamper detection
-// - Background verification scheduling
+// - Clock-rollback watermark and bounded offline grace (fail closed)
+// - Background verification with bounded retries (fails closed after grace)
 //
 // # Quick Start
 //
 //	cfg := licensing.Config{
-//	    ServerURL:         "https://licensing.example.com",
-//	    ProductID:         "my-product",
+//	    ServerURL:  "https://licensing.example.com",
+//	    ProductID:  "my-product",
+//	    // REQUIRED, provisioned with the app — never from the server/license:
+//	    TrustedSigningPublicKeysPEM: []string{serverSigningPublicKeyPEM},
 //	    DeviceKeyProvider: "auto",
 //	}
 //	client, err := licensing.NewClient(cfg)
@@ -52,7 +54,6 @@
 package licensing
 
 import (
-	"fmt"
 	"path/filepath"
 
 	"github.com/oarkflow/licensing/pkg/client"
@@ -170,16 +171,14 @@ type Client struct {
 	config       Config
 	licensePath  string
 	checksumPath string
-
-	TamperEnabled      bool
-	TamperDetector     *TamperDetector
-	SecurityMetrics    *SecurityMetrics
-	KeyRotationManager *KeyRotationManager
 }
 
 // NewClient creates a new licensing client with the given configuration.
 func NewClient(cfg Config) (*Client, error) {
 	resolved := ResolveClientConfig(cfg)
+	if err := resolved.Validate(); err != nil {
+		return nil, err
+	}
 	inner, err := client.New(resolved.toClientConfig())
 	if err != nil {
 		return nil, err
@@ -189,9 +188,6 @@ func NewClient(cfg Config) (*Client, error) {
 		config:       resolved,
 		licensePath:  filepath.Join(resolved.ConfigDir, resolved.LicenseFile),
 		checksumPath: filepath.Join(resolved.ConfigDir, resolved.LicenseFile+".chk"),
-	}
-	if cfg.TamperDetection {
-		c.EnableTamperDetection()
 	}
 	return c, nil
 }
@@ -217,57 +213,3 @@ type (
 func NewOfflineClient(cfg OfflineConfig) (*OfflineClient, error) {
 	return off.New(cfg)
 }
-
-// RunIntegrityChecks performs immediate integrity checks and returns any failures.
-func (c *Client) RunIntegrityChecks() []TamperFailure {
-	if c.TamperDetector == nil {
-		c.TamperDetector = NewTamperDetector(0)
-	}
-	checkDebugger()
-	checkPermissions()
-	checkEnvironment()
-	return c.TamperDetector.Failures()
-}
-
-// EnableTamperDetection starts the background tamper detection goroutine.
-func (c *Client) EnableTamperDetection() {
-	if c.TamperDetector == nil {
-		c.TamperDetector = NewTamperDetector(0)
-	}
-	c.TamperDetector.Start()
-	c.TamperEnabled = true
-	if c.SecurityMetrics == nil {
-		c.SecurityMetrics = NewSecurityMetrics()
-	}
-}
-
-// VerifyWithIntegrity verifies the local license and runs integrity checks.
-// Returns the license data, integrity failures, and any error.
-func (c *Client) VerifyWithIntegrity() (*LicenseData, []TamperFailure, error) {
-	failures := c.RunIntegrityChecks()
-	if c.SecurityMetrics != nil {
-		c.SecurityMetrics.RecordTamperCheck(len(failures) == 0)
-	}
-
-	data, err := c.Verify()
-	success := err == nil && data != nil
-	if c.SecurityMetrics != nil {
-		c.SecurityMetrics.RecordValidation(success)
-	}
-
-	if err != nil {
-		return nil, failures, err
-	}
-	return data, failures, nil
-}
-
-// GetSecurityMetrics returns the current security metrics snapshot.
-func (c *Client) GetSecurityMetrics() (*SecurityMetricsSnapshot, error) {
-	if c.SecurityMetrics == nil {
-		return nil, fmt.Errorf("security metrics not initialized")
-	}
-	snap := c.SecurityMetrics.Snapshot()
-	return &snap, nil
-}
-
-

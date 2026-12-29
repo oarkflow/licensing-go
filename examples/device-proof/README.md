@@ -11,10 +11,12 @@ Provider order for `--device-key-provider=auto`:
 2. OS keyring/keychain when available.
 3. Software Ed25519 key file with `0600` permissions.
 
+`--trusted-signing-key` is REQUIRED in all modes (provisioned with the app).
+
 Print the current device identity:
 
 ```bash
-go run ./examples/device-proof --server http://localhost:6601 --allow-insecure-http
+go run ./examples/device-proof --server http://localhost:6601 --allow-insecure-http --trusted-signing-key /path/to/server_signing_public_key.pem
 ```
 
 Activate:
@@ -23,6 +25,7 @@ Activate:
 go run ./examples/device-proof \
   --server http://localhost:6601 \
   --allow-insecure-http \
+  --trusted-signing-key /path/to/server_signing_public_key.pem \
   --action activate \
   --email user@example.com \
   --client-id client_123 \
@@ -32,13 +35,13 @@ go run ./examples/device-proof \
 Verify an existing local license:
 
 ```bash
-go run ./examples/device-proof --action verify
+go run ./examples/device-proof --server http://localhost:6601 --allow-insecure-http --trusted-signing-key /path/to/server_signing_public_key.pem --action verify
 ```
 
 Force a provider:
 
 ```bash
-go run ./examples/device-proof --device-key-provider tpm
-go run ./examples/device-proof --device-key-provider os
-go run ./examples/device-proof --device-key-provider software
+go run ./examples/device-proof --trusted-signing-key /path/to/server_signing_public_key.pem --device-key-provider tpm
+go run ./examples/device-proof --trusted-signing-key /path/to/server_signing_public_key.pem --device-key-provider os
+go run ./examples/device-proof --trusted-signing-key /path/to/server_signing_public_key.pem --device-key-provider software
 ```

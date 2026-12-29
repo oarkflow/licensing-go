@@ -13,7 +13,7 @@ import (
 
 	"github.com/charmbracelet/huh"
 	"github.com/mattn/go-isatty"
-	"github.com/phuslu/log"
+	"github.com/oarkflow/zlog"
 )
 
 // Credentials holds license activation credentials
@@ -24,7 +24,7 @@ type Credentials struct {
 	IsTrial    bool   `json:"is_trial,omitempty"`
 	// Source indicates where these credentials were obtained (e.g. "stdin", "file", "param").
 	// It is not serialized to JSON when sent to the activation server.
-	Source     string `json:"-"`
+	Source string `json:"-"`
 }
 
 // LicensedAppFunc is the function signature for the licensed application handler
@@ -69,10 +69,10 @@ func Run(cfg Config, handler LicensedAppFunc) {
 	licenseData, err := EnsureActivated(clientCfg)
 	if err != nil {
 		if errors.Is(err, ErrServerUnavailable) {
-			log.Warn().Err(err).Msg("license server unavailable, cannot verify license")
-			log.Fatal().Msg("please check your network connection and try again")
+			zlog.Warn("license server unavailable, cannot verify license", zlog.ErrorChain(err))
+			zlog.Default().Fatal("please check your network connection and try again")
 		}
-		log.Fatal().Err(err).Msg("license activation failed")
+		zlog.Default().Fatal("license activation failed", zlog.ErrorChain(err))
 	}
 	// Check trial status and warn if expiring soon
 	if licenseData.IsTrial {
@@ -85,7 +85,7 @@ func Run(cfg Config, handler LicensedAppFunc) {
 			fmt.Println("Please subscribe to continue using the application.")
 			fmt.Println("Or enter your license credentials to activate.")
 			fmt.Println("═══════════════════════════════════════════════════════════════")
-			log.Fatal().Msg("trial license expired")
+			zlog.Default().Fatal("trial license expired")
 		} else if trialInfo.DaysRemaining <= 3 {
 			fmt.Println()
 			fmt.Printf("⚠️  Your trial expires in %d day(s)!\n", trialInfo.DaysRemaining)
@@ -99,7 +99,7 @@ func Run(cfg Config, handler LicensedAppFunc) {
 		return
 	}
 	if err := handler(ctx, licenseData); err != nil {
-		log.Fatal().Err(err).Msg("application error")
+		zlog.Default().Fatal("application error", zlog.ErrorChain(err))
 	}
 }
 
@@ -140,7 +140,7 @@ func attemptActivation(client *Client, credentials ...*Credentials) (*LicenseDat
 		if creds == nil {
 			if c, err := loadCredentialsFromCWD(); err != nil {
 				// Non-fatal; continue to other resolution methods.
-				log.Warn().Err(err).Msg("failed to load credentials from licensing.json in current directory")
+				zlog.Warn("failed to load credentials from licensing.json in current directory", zlog.ErrorChain(err))
 			} else if c != nil {
 				creds = c
 				credSource = "file:./licensing.json"
@@ -214,7 +214,7 @@ func restartAfterActivation() {
 	fmt.Println("🔁 Restarting Secretr to finish activation...")
 	exe, err := os.Executable()
 	if err != nil {
-		log.Fatal().Err(err).Msg("failed to locate executable for restart")
+		zlog.Default().Fatal("failed to locate executable for restart", zlog.ErrorChain(err))
 	}
 	if len(originalArgs) == 0 {
 		originalArgs = []string{exe}
@@ -224,7 +224,7 @@ func restartAfterActivation() {
 	cmd.Stderr = os.Stderr
 	cmd.Stdin = os.Stdin
 	if err := cmd.Start(); err != nil {
-		log.Fatal().Err(err).Msg("failed to restart after activation")
+		zlog.Default().Fatal("failed to restart after activation", zlog.ErrorChain(err))
 	}
 	os.Exit(0)
 }
